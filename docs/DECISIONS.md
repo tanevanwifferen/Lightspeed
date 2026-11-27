@@ -638,7 +638,8 @@ exists to save process starts), `raw` (skips the capability guard and the
 readiness gate that make an answer trustworthy), `help` (`tools/list` is the
 surface), `mcp` (it is the server), and `install` (it can download and run an
 installer; nothing does that as a side effect of an agent's call, PLAN §6). Of
-`daemon`, only `status` is a tool as `daemon_status`: `stop` would let an agent
+`daemon`, only `status` is a tool as `daemon_status` (and, since D49, `start` as
+`daemon_start`): `stop` would let an agent
 throw away the warm servers every later call depends on, and `logs` and `serve`
 are for a human and for the auto-spawn. That `logs` is read-only and harmless is
 true and is not enough to have put it on the list; adding it is one table entry.
@@ -2553,3 +2554,54 @@ listing them flat would let a per-directory default work cleanly, but that is
 a different, larger change than "drop a redundant field," and nothing in the
 benchmark asked for it.
 
+## D49 — Directory-scoped commands ask every server of the workspace, in parallel; `daemon start` starts them all
+
+**Decision:** `workspace_symbol`, `--symbol` and the new `daemon start` resolve a
+directory to *every* (server, project root) pair among its files and ask them all at
+the same time (`internal/cli/fanout.go`). Before this, a directory was represented by
+the first file in lexical order that any server claimed (`anchorFile`), so in a
+repository with `backend/` (Go) and `frontend/` (TypeScript) a name search saw the
+backend only, and `--symbol` could not name a frontend symbol at all. This supersedes
+the one-session resolution of D11; D11's matching rule is unchanged and now runs over
+the candidates of all servers together.
+
+The daemon did not change. It was already one process per repository holding one
+session per (server, root) (D17, `daemon.Workspace`), started lazily by the first file
+that needed it. What was missing was a caller that asks for all of them: the fan-out is
+on the client, one connection per target, and the pool sees ordinary requests.
+
+*Partial answers.* PLAN §5.2 applied to several servers. If no server answered, the
+first failure is the error, exactly as with one server. If some answered and something
+was found, the answer stands and each failure is a warning that names the server not
+searched. If some answered and *nothing* was found, a server that would have answered
+(not ready, timed out, crashed) is the command's error — its silence must not read as
+"none" — while a server that is not installed or lacks the method is still only a
+warning: asking again will not change it, and making every empty answer in a
+repository with one stray Python script a `server_not_installed` error would train
+callers to ignore the code.
+
+*Ambiguity across languages.* A name that a Go function and a TypeScript function
+share is two candidates for `--symbol` and exit 2. Preferring one language would be
+the silent first match D11 forbids.
+
+*Bounds.* At most 16 targets for one command, with a warning past that. Files with no
+root marker fall back to their own directory as the root, which for a tree of loose
+scripts is one server per directory; only the first such root of each server is kept,
+and the rest are counted in a warning. The walk is `anchorFile`'s (same skip list,
+same 20000-entry bound), with the root search paid once per (directory, language)
+and not per file — which assumes that files of one language in one directory resolve
+alike; a user-written activation glob that splits a directory by file name between
+two servers is the case it would miss.
+
+*Paths.* One target prints paths relative to that server's root, as every file-scoped
+command does. Several targets have no root in common but the workspace's, so the
+paths are relative to that (`data.root` says which).
+
+*`daemon start`* returns when every server has answered `initialize`, not when every
+one has finished indexing: that can take minutes, each server's state is in the
+answer, and a query that arrives early waits or says `not_ready` as always. It is an
+MCP tool (`daemon_start`) because warming up is what an agent wants to do first and
+it cannot destroy anything; `stop` stays off the surface (D20's reasoning).
+
+**Not done:** `check` still reports one server's diagnostics per directory and says
+so in a warning (PLAN §8), and `help <dir>` describes the first server's surface.

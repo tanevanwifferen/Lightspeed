@@ -502,12 +502,20 @@ func init() {
 		{
 			Name:    "daemon",
 			Args:    daemonSubcommands + " [--path DIR]",
-			Summary: "inspect or stop the workspace's shared language-server daemon",
+			Summary: "start, inspect or stop the workspace's shared language-server daemon",
 			Run:     daemonCommand,
-			// Only `status` is a tool. `stop` would let an agent throw away
+			// `start` and `status` are tools. `stop` would let an agent throw away
 			// the warm servers every later call depends on, and `logs`
 			// and `serve` are for a human debugging and for the auto-spawn.
 			MCP: []toolSpec{{
+				Name:        "daemon_start",
+				Prefix:      []string{"start"},
+				Description: "Start every language server the workspace has files for (backend and frontend alike) before the first query. Returns each server's state.",
+				Params: withParams([]param{
+					{Flag: "path", Type: typeString, Path: true, WorkspaceDefault: true,
+						Desc: "Any file or directory inside the workspace (default: workspace)."},
+				}, managementParams()),
+			}, {
 				Name:        "daemon_status",
 				Prefix:      []string{"status"},
 				Description: "State of the workspace's warm language-server daemon and each server it holds.",

@@ -91,6 +91,7 @@ lightspeed call_hierarchy --symbol 'store.UserRepo.Find' --direction incoming
 lightspeed help                       # the static surface
 lightspeed help internal/store/user.go  # what that file's server actually offers
 
+lightspeed daemon start               # start every server the workspace needs, at once
 lightspeed daemon status              # the warm servers behind this workspace
 lightspeed daemon stop
 lightspeed --no-daemon references internal/store/user.go:42:8   # a fresh server, in process
@@ -148,7 +149,7 @@ first one left a daemon running, and its warm server answers. See
 | `guide` / `version` | the agent policy generated from this table; the build identity | — |
 | `batch` | one query per input line | — |
 | `raw <method>` | send one JSON-RPC request, print the result | — (escape hatch) |
-| `daemon status\|stop\|logs` | inspect or stop the workspace's shared daemon | — |
+| `daemon start\|status\|stop\|logs` | start, inspect or stop the workspace's shared daemon | — |
 | `servers` | the configured servers, which layer set each key, and whether each is installed | — |
 | `install <name>` | print the mise command that installs a server; `--run` runs it | — |
 | `doctor [path...]` | diagnose config layers, executables, mise and routing | — |
@@ -214,6 +215,7 @@ down on its own, which returns its memory long before the daemon goes. Nothing i
 replaced by the next command.
 
 ```sh
+lightspeed daemon start  [--path DIR]   # start every server the workspace has files for
 lightspeed daemon status [--path DIR]   # pid, socket, workspace, idle timeouts, and each
                                         # pooled server as starting | indexing | ready
 lightspeed daemon stop   [--path DIR]   # returns once the daemon *process* has exited
@@ -226,12 +228,38 @@ is an answer, not an error: `status` says `running:false`, `stop` says
 is the daemon's stderr, which includes every language server's, and is kept
 beside the socket — it is appended to and never rotated.
 
+**Several servers in one repository.** A repository with, say, a Go backend and a
+TypeScript frontend has one daemon that holds one server per (server, project root):
+`gopls` rooted at `backend/`, the TypeScript server rooted at `frontend/`. A command
+that names a file is routed by the file. A command that names only a directory —
+`workspace_symbol`, `--symbol`, `daemon start` — asks every server that handles a
+file under `--path`, at the same time, and merges the answers:
+
+- `daemon start` starts them all up front, so the indexing is paid once and in
+  parallel and not by the first query of each language. It returns when each server
+  has answered `initialize`; `state` says which are still `indexing`. A server that
+  cannot be started is listed under `failed` and does not stop the others.
+- `workspace_symbol` and `--symbol` search all of them. Paths are then relative to
+  the workspace root (`data.root`), the one root the servers share. A name that two
+  languages declare is ambiguous for `--symbol`, as it is for you.
+- A server that is **not installed** (or has no `workspace/symbol`) is a warning,
+  `not searched — <server> at <root>: …`, on every answer it is missing from. A
+  server that is **not ready**, timed out or crashed is also a warning when the
+  others found something — and the command's error when they found nothing, because
+  an empty answer it might have filled cannot be vouched for.
+- `--server NAME` keeps only that server (in each of its roots); `--language` names
+  one language and one server, as before. At most 16 roots are searched for one
+  command; past that, a warning says so and `--path` narrows the search.
+
+`check` and `help <dir>` still use one server for a directory: run them once for each
+project root.
+
 **`--no-daemon`** (or `LIGHTSPEED_NO_DAEMON=1`) starts a fresh server for the one
 command, in this process, and shuts it down when the command ends: nothing is
 spawned, dialled or left behind. It is for CI, for debugging, and for anything
 that must not depend on state left by an earlier command. It is accepted before
 the subcommand or after it, and a `batch` passes it on to its queries.
-`daemon status|stop|logs` with `--no-daemon` is a usage error: there is no
+`daemon start|status|stop|logs` with `--no-daemon` is a usage error: there is no
 daemon to ask.
 
 What a warm server does and does not know:
@@ -325,7 +353,8 @@ lightspeed references --symbol 'store.UserRepo.Find' --path ./internal
 
 `--symbol` accepts a dotted path and resolves it through `workspace/symbol`, so
 that a caller who knows the name but not the column (an agent, mostly) does not
-have to guess one. `--path` says which workspace to search (default `.`).
+have to guess one. `--path` says which workspace to search (default `.`); every
+server that handles a file under it is asked (see *Several servers in one repository*).
 
 The matching rule, in full:
 
@@ -1060,7 +1089,7 @@ not per call.
 `search_symbols`, `repo_map`, `find_importers`, `imports`, `dependency_graph`,
 `dependency_cycles`, `index_status`, `index_build` and `index_clear` (see
 [The workspace index](#the-workspace-index-whole-repo-queries)), plus `servers`, `doctor`
-and `daemon_status`, and the composed tools `type_hierarchy`, `check_references`, `blast_radius`,
+`daemon_start` and `daemon_status`, and the composed tools `type_hierarchy`, `check_references`, `blast_radius`,
 `rename_check`, `delete_check`, `dead_code`, `changed_symbols`, `churn`, `hotspots`, `related`,
 `task_context`, `guide` and `version` (see [Composed analysis tools](#composed-analysis-tools)).
 The server's `instructions` are `guide --compact`. (`index_build` and `index_clear` write only the cache, so they carry

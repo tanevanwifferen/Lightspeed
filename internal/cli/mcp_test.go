@@ -91,7 +91,7 @@ func resultExit(t *testing.T, res *mcp.CallToolResult) int {
 // entry that stops being one, fails here rather than passing unnoticed.
 var wantTools = []string{
 	"blast_radius", "call_hierarchy", "changed_symbols", "check", "check_references", "churn",
-	"codeaction", "context", "daemon_status", "dead_code", "definition", "delete_check",
+	"codeaction", "context", "daemon_start", "daemon_status", "dead_code", "definition", "delete_check",
 	"dependency_cycles", "dependency_graph", "doctor", "file", "find_importers", "format", "guide",
 	"hotspots", "hover", "implementation", "imports", "index_build", "index_clear", "index_status",
 	"outline", "references", "related", "rename", "rename_check", "repo_map", "repo_outline",
@@ -228,7 +228,7 @@ func TestMCPEveryCommandIsExposedOrExcluded(t *testing.T) {
 			tools = append(tools, spec.Name)
 			// One tool per subcommand, named as it is typed; `daemon` and
 			// `index` are the commands whose tools are subcommands of them.
-			if spec.Name != c.Name && !(c.Name == "daemon" && spec.Name == "daemon_status") &&
+			if spec.Name != c.Name && !(c.Name == "daemon" && strings.HasPrefix(spec.Name, "daemon_")) &&
 				!(c.Name == "index" && strings.HasPrefix(spec.Name, "index_")) {
 				t.Errorf("command %q provides a tool named %q", c.Name, spec.Name)
 			}
@@ -249,8 +249,9 @@ func TestMCPEveryCommandIsExposedOrExcluded(t *testing.T) {
 	}
 	// daemon's other subcommands stay off the surface.
 	daemon := lookupCommand("daemon")
-	if len(daemon.MCP) != 1 || !slices.Equal(daemon.MCP[0].Prefix, []string{"status"}) {
-		t.Errorf("daemon exposes %+v, want only `daemon status`", daemon.MCP)
+	if len(daemon.MCP) != 2 || !slices.Equal(daemon.MCP[0].Prefix, []string{"start"}) ||
+		!slices.Equal(daemon.MCP[1].Prefix, []string{"status"}) {
+		t.Errorf("daemon exposes %+v, want only `daemon start` and `daemon status`", daemon.MCP)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/tanevanwifferen/Lightspeed/internal/gopls/protocol"
 	"github.com/tanevanwifferen/Lightspeed/internal/render"
 )
 
@@ -133,10 +134,12 @@ func symbolsCommand(e *env, c *command, args []string) int {
 // Unlike every other read-only command this one names no file, so
 // there is nothing to route on. --path says which tree to search
 // (default the current directory) and --language names its language
-// outright; without either, a file in the tree is found to speak for
-// it. The server's own ordering is preserved because it is a relevance
-// ranking, and re-sorting it by path would throw away the one thing
-// the server knows and we do not.
+// outright; without --language, every server that handles a file in
+// the tree is asked, each in its own workspace root, at the same time
+// (fanout.go) — a repository with a backend and a frontend is searched
+// as one. Each server's own ordering is preserved because it is a
+// relevance ranking, and re-sorting it by path would throw away the one
+// thing the server knows and we do not.
 func workspaceSymbolCommand(e *env, c *command, args []string) int {
 	var (
 		path     string
@@ -157,43 +160,68 @@ func workspaceSymbolCommand(e *env, c *command, args []string) int {
 		return e.fail(err)
 	}
 
-	match, err := e.resolveWorkspace(path, language, common.server)
+	matches, warnings, err := e.resolveWorkspaceAll(path, language, common.server)
 	if err != nil {
 		return e.fail(err)
 	}
+	sessions, failures := openSessions(e, matches, common)
+	defer closeSessions(sessions)
+	answers, failed := querySessions(e, common, sessions, c.Method, map[string]any{"query": positional[0]})
+	failures = append(failures, failed...)
 
-	connectCtx, cancelConnect := context.WithTimeout(e.base(), common.timeout)
-	defer cancelConnect()
-	s, err := startSession(connectCtx, e, match, common.gateOptions())
-	if err != nil {
-		return e.fail(err)
-	}
-	defer s.close()
-
-	ctx, cancel := context.WithTimeout(e.base(), common.timeout+gateSlack)
-	defer cancel()
-	res, err := s.query(ctx, c.Method, map[string]any{"query": positional[0]})
-	if err != nil {
-		return e.fail(err)
-	}
-
-	syms, err := decodeWorkspaceSymbols(res.Result)
-	if err != nil {
-		return e.fail(err)
-	}
-	// Ids need each result's file outlined (a `~N` suffix depends on every
-	// duplicate in it), which idIndex does, within limits it reports.
 	root, err := commandWorkspace(path)
 	if err != nil {
 		return e.fail(err)
 	}
-	index := newIDIndex(e, s, root)
-	ids := make([]string, len(syms))
-	for i, sym := range syms {
-		if sym.HasRange {
-			ids[i] = index.idAt(sym.URI, sym.Range)
-		}
+	// Each server's answer is rendered by the session that gave it, and the
+	// answers are joined in target order. Within one server the order is the
+	// server's own; two roots of one server can name the same symbol, and it
+	// is reported once.
+	type place struct {
+		uri  protocol.DocumentURI
+		rng  protocol.Range
+		name string
 	}
-	rs, warnings := symbolSet(s, "workspace_symbol", syms, ids)
-	return e.writeResults(format, rs, common.renderOptions(s.match.Root, slices.Concat(res.Warnings, warnings, index.summary())))
+	rs := render.ResultSet{Kind: "workspace_symbol", Results: []render.Result{}}
+	seen := map[place]bool{}
+	for _, a := range answers {
+		all, err := decodeWorkspaceSymbols(a.res.Result)
+		if err != nil {
+			return e.fail(err)
+		}
+		syms := all[:0:0]
+		for _, sym := range all {
+			k := place{sym.URI, sym.Range, sym.Qualified}
+			if !seen[k] {
+				seen[k] = true
+				syms = append(syms, sym)
+			}
+		}
+		// Ids need each result's file outlined (a `~N` suffix depends on every
+		// duplicate in it), which idIndex does, within limits it reports.
+		index := newIDIndex(e, a.s, root)
+		ids := make([]string, len(syms))
+		for i, sym := range syms {
+			if sym.HasRange {
+				ids[i] = index.idAt(sym.URI, sym.Range)
+			}
+		}
+		part, partWarnings := symbolSet(a.s, rs.Kind, syms, ids)
+		rs.Results = append(rs.Results, part.Results...)
+		warnings = slices.Concat(warnings, a.res.Warnings, partWarnings, index.summary())
+	}
+	failWarnings, err := settleFailures(len(answers), len(rs.Results) > 0, failures)
+	if err != nil {
+		return e.fail(err)
+	}
+	warnings = append(warnings, failWarnings...)
+
+	// One server's paths are relative to its own root, as every file-scoped
+	// command prints them. Several servers have no root in common but the
+	// workspace's.
+	renderRoot := root
+	if len(matches) == 1 {
+		renderRoot = matches[0].Root
+	}
+	return e.writeResults(format, rs, common.renderOptions(renderRoot, warnings))
 }

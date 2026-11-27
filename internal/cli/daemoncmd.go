@@ -20,7 +20,7 @@ import (
 // usage text lists it. `serve` is what a client's auto-spawn runs and is
 // not meant to be typed; the other three are PLAN §4's
 // `daemon status|stop|logs`.
-const daemonSubcommands = "status|stop|logs"
+const daemonSubcommands = "start|status|stop|logs"
 
 // daemonCommand implements `lightspeed daemon status|stop|logs`, and the
 // hidden `daemon serve` that the auto-spawn re-executes (PLAN §3).
@@ -31,6 +31,8 @@ func daemonCommand(e *env, c *command, args []string) int {
 	switch args[0] {
 	case "serve":
 		return daemonServe(e, args[1:])
+	case "start":
+		return daemonStart(e, c, args[1:])
 	case "status":
 		return daemonStatus(e, c, args[1:])
 	case "stop":
@@ -235,6 +237,20 @@ func daemonStatus(e *env, c *command, args []string) int {
 	ctx, cancel := context.WithTimeout(e.base(), t.common.timeout)
 	defer cancel()
 
+	data, err := t.status(ctx)
+	if err != nil {
+		return e.fail(err)
+	}
+
+	if t.format == render.FormatText {
+		writeStatusText(e.stdout, data)
+		return ExitOK
+	}
+	return t.write(e, data, nil)
+}
+
+// status asks the workspace's daemon, if one is running, what it holds.
+func (t *daemonTarget) status(ctx context.Context) (daemonStatusData, error) {
 	data := daemonStatusData{
 		Workspace: t.opts.Workspace,
 		Socket:    t.opts.Socket,
@@ -243,13 +259,13 @@ func daemonStatus(e *env, c *command, args []string) int {
 	}
 	h, err := t.dial(ctx)
 	if err != nil {
-		return e.fail(err)
+		return data, err
 	}
 	if h != nil {
 		defer h.Close()
 		st, err := h.Status(ctx)
 		if err != nil {
-			return e.fail(remoteOrPlain(err))
+			return data, remoteOrPlain(err)
 		}
 		data.Running = true
 		data.PID, data.Executable = st.PID, st.Executable
@@ -272,12 +288,77 @@ func daemonStatus(e *env, c *command, args []string) int {
 			})
 		}
 	}
+	return data, nil
+}
 
+// daemonStartData is the payload of `daemon start`: the daemon's status
+// once every server was asked to start, and the ones that could not be.
+type daemonStartData struct {
+	daemonStatusData
+	Failed []daemonFailedData `json:"failed,omitempty"`
+}
+
+// daemonFailedData is one server `daemon start` could not start.
+type daemonFailedData struct {
+	Server string `json:"server"`
+	Root   string `json:"root"`
+	Code   string `json:"code"`
+	Error  string `json:"error"`
+}
+
+// daemonStart implements `lightspeed daemon start`: start the workspace's
+// daemon and, in it, every language server the workspace has files for —
+// each (server, workspace root) pair, at the same time (fanout.go).
+//
+// Servers start lazily without it: the first query about a Go file starts
+// gopls, the first about a TypeScript file its server, and each first query
+// pays for the indexing. This pays for all of it at once, up front. It
+// returns when every server has answered `initialize`, not when every one
+// has finished indexing: that can take minutes, the state of each is in the
+// answer (and in `daemon status`), and a query that arrives early waits or
+// says not_ready as it always does.
+//
+// A server that cannot be started is listed and does not fail the others;
+// the exit code is that of the first failure only when nothing started.
+func daemonStart(e *env, c *command, args []string) int {
+	t, err := parseDaemonTarget(e, c, "start", args, nil)
+	if err != nil {
+		return e.flagError(err)
+	}
+	matches, warnings, err := e.resolveWorkspaceAll(t.opts.Workspace, "", t.common.server)
+	if err != nil {
+		return e.fail(err)
+	}
+	sessions, failures := openSessions(e, matches, t.common)
+	closeSessions(sessions)
+	if len(sessions) == 0 {
+		return e.fail(failures[0].err)
+	}
+
+	ctx, cancel := context.WithTimeout(e.base(), t.common.timeout)
+	defer cancel()
+	status, err := t.status(ctx)
+	if err != nil {
+		return e.fail(err)
+	}
+	data := daemonStartData{daemonStatusData: status}
+	for _, f := range failures {
+		data.Failed = append(data.Failed, daemonFailedData{
+			Server: f.match.Server.Name, Root: f.match.Root,
+			Code: string(render.CodeForError(f.err)), Error: oneLine(f.err.Error()),
+		})
+	}
 	if t.format == render.FormatText {
-		writeStatusText(e.stdout, data)
+		writeStatusText(e.stdout, data.daemonStatusData)
+		for _, f := range data.Failed {
+			fmt.Fprintf(e.stdout, "  %s %s [failed] %s\n", f.Server, f.Root, f.Error)
+		}
+		for _, w := range warnings {
+			fmt.Fprintf(e.stderr, "warning: %s\n", w)
+		}
 		return ExitOK
 	}
-	return t.write(e, data, nil)
+	return t.write(e, data, warnings)
 }
 
 // writeStatusText is the human reading of `daemon status`.

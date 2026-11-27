@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"slices"
@@ -117,47 +117,73 @@ func (e *env) location(common *commonFlags, sf *symbolFlags, loc string) (string
 
 // resolveSymbol turns a dotted symbol path into a location.
 //
-// It runs in its own short-lived session: the symbol names no file, so
-// the server to ask is the one that handles --path, and the file the
-// answer points at may be handled by a different one. Two sessions is
-// the honest cost of that — with the daemon's server pool it is two
-// lookups rather than two server startups.
+// It runs in its own short-lived sessions: the symbol names no file, so
+// every server that handles a file under --path is asked, at the same
+// time (fanout.go), and the file the answer points at is then queried
+// through the ordinary path. With the daemon's server pool these are
+// lookups rather than server startups.
+//
+// The candidates of all servers are chosen among together, so a name
+// that a Go type and a TypeScript class share is ambiguous, as it is
+// to the caller.
 func resolveSymbol(e *env, common *commonFlags, sf *symbolFlags) (string, []string, error) {
 	segments, err := symbolSegments(sf.query)
 	if err != nil {
 		return "", nil, err
 	}
 
-	match, err := e.resolveWorkspace(sf.path, "", common.server)
+	matches, warnings, err := e.resolveWorkspaceAll(sf.path, "", common.server)
 	if err != nil {
 		return "", nil, err
 	}
+	sessions, failures := openSessions(e, matches, common)
+	defer closeSessions(sessions)
 
-	connectCtx, cancelConnect := context.WithTimeout(e.base(), common.timeout)
-	defer cancelConnect()
-	s, err := startSession(connectCtx, e, match, common.gateOptions())
-	if err != nil {
-		return "", nil, err
-	}
-	defer s.close()
-
-	ctx, cancel := context.WithTimeout(e.base(), common.timeout+gateSlack)
-	defer cancel()
 	// The query is the last segment only. workspace/symbol matches
 	// names, not paths: servers differ on whether they do substring,
 	// fuzzy or prefix matching, and every one of them can find a
 	// symbol by its own name. The path is applied here instead, where
 	// the rule is written down and testable.
-	res, err := s.query(ctx, methodWorkspaceSymbol, map[string]any{"query": segments[len(segments)-1]})
-	if err != nil {
-		return "", nil, err
+	answers, failed := querySessions(e, common, sessions, methodWorkspaceSymbol,
+		map[string]any{"query": segments[len(segments)-1]})
+	failures = append(failures, failed...)
+
+	var syms []sourcedSymbol
+	for _, a := range answers {
+		decoded, err := decodeWorkspaceSymbols(a.res.Result)
+		if err != nil {
+			return "", nil, err
+		}
+		for _, sym := range decoded {
+			syms = append(syms, sourcedSymbol{symbol: sym, s: a.s})
+		}
+		warnings = append(warnings, a.res.Warnings...)
 	}
-	syms, err := decodeWorkspaceSymbols(res.Result)
-	if err != nil {
-		return "", nil, err
+
+	loc, chosen, err := chooseSymbol(sf.query, segments, syms)
+	// A server that would have answered and did not outranks "no such
+	// symbol": the symbol may be the one it knows. An ambiguity stands
+	// either way — more candidates cannot make it less ambiguous.
+	failWarnings, failErr := settleFailures(len(answers), err == nil || render.CodeForError(err) != render.CodeNotFound, failures)
+	if failErr != nil {
+		return "", nil, failErr
 	}
-	loc, warnings, err := chooseSymbol(s, sf.query, segments, syms)
-	return loc, append(res.Warnings, warnings...), err
+	if err != nil && len(failWarnings) > 0 && render.CodeForError(err) == render.CodeNotFound {
+		var coded *render.CodedError
+		if errors.As(err, &coded) {
+			withNote := *coded
+			withNote.Message += "; " + strings.Join(failWarnings, "; ")
+			err = &withNote
+		}
+	}
+	return loc, slices.Concat(warnings, failWarnings, chosen), err
+}
+
+// A sourcedSymbol is a workspace/symbol candidate with the session that
+// offered it, which is the one that can map its position.
+type sourcedSymbol struct {
+	symbol
+	s *session
 }
 
 // symbolSegments splits a dotted symbol path, rejecting the shapes
@@ -194,13 +220,13 @@ func symbolSegments(query string) ([]string, error) {
 // Anything still ambiguous after that is an error naming every
 // candidate as a location — never a silent first match. Picking one
 // for the caller is how an agent renames the wrong Handle.
-func chooseSymbol(s *session, query string, segments []string, syms []symbol) (string, []string, error) {
+func chooseSymbol(query string, segments []string, syms []sourcedSymbol) (string, []string, error) {
 	var (
-		matches []symbol
-		exact   []symbol
+		matches []sourcedSymbol
+		exact   []sourcedSymbol
 	)
 	for _, sym := range syms {
-		if !matchesSymbolPath(sym, segments) {
+		if !matchesSymbolPath(sym.symbol, segments) {
 			continue
 		}
 		matches = append(matches, sym)
@@ -218,16 +244,17 @@ func chooseSymbol(s *session, query string, segments []string, syms []symbol) (s
 		return "", nil, noSuchSymbolError(query, syms)
 	case 1:
 	default:
-		return "", nil, ambiguousSymbolError(s, query, matches)
+		return "", nil, ambiguousSymbolError(query, matches)
 	}
 
 	sym := matches[0]
+	s := sym.s
 	if !sym.HasRange {
 		return "", nil, render.Errorf(render.CodeNotFound,
 			"--symbol %q: %s told us the symbol is in %s but not where; name a location instead",
 			query, s.match.Server.Name, sym.URI)
 	}
-	where, err := symbolLocation(s, sym)
+	where, err := symbolLocation(s, sym.symbol)
 	if err != nil {
 		return "", nil, err
 	}
@@ -246,14 +273,14 @@ func matchesSymbolPath(sym symbol, segments []string) bool {
 }
 
 // dedupeSymbols collapses candidates that point at the same place.
-func dedupeSymbols(syms []symbol) []symbol {
+func dedupeSymbols(syms []sourcedSymbol) []sourcedSymbol {
 	type key struct {
 		uri  protocol.DocumentURI
 		rng  protocol.Range
 		name string
 	}
 	seen := make(map[key]bool, len(syms))
-	out := make([]symbol, 0, len(syms))
+	out := make([]sourcedSymbol, 0, len(syms))
 	for _, sym := range syms {
 		k := key{sym.URI, sym.Range, sym.Qualified}
 		if seen[k] {
@@ -285,7 +312,7 @@ func symbolLocation(s *session, sym symbol) (string, error) {
 // noSuchSymbolError reports a symbol path that matched nothing, and
 // names what the server did offer for the same last segment — which is
 // usually enough to see that the container prefix is wrong.
-func noSuchSymbolError(query string, syms []symbol) error {
+func noSuchSymbolError(query string, syms []sourcedSymbol) error {
 	names := make([]string, 0, len(syms))
 	for _, sym := range syms {
 		if len(names) == symbolCandidateLimit {
@@ -308,7 +335,7 @@ func noSuchSymbolError(query string, syms []symbol) error {
 // anything, the invocation failed to identify one thing, and the fix
 // is on the command line. Every candidate is reported as a location so
 // that the retry is a copy-paste rather than a second search.
-func ambiguousSymbolError(s *session, query string, matches []symbol) error {
+func ambiguousSymbolError(query string, matches []sourcedSymbol) error {
 	type candidate struct {
 		Symbol   string `json:"symbol"`
 		Kind     string `json:"kind,omitempty"`
@@ -317,7 +344,7 @@ func ambiguousSymbolError(s *session, query string, matches []symbol) error {
 	candidates := make([]candidate, 0, len(matches))
 	described := make([]string, 0, len(matches))
 	for _, sym := range matches {
-		where, err := symbolLocation(s, sym)
+		where, err := symbolLocation(sym.s, sym.symbol)
 		if err != nil || !sym.HasRange {
 			// Unreadable or position-less: still a candidate, and
 			// hiding it would understate the ambiguity.
